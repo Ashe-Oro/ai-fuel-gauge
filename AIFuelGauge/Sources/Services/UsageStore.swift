@@ -211,7 +211,8 @@ final class UsageStore: ObservableObject {
     // MARK: - Claude reset-time parsing
     //
     // Claude's /usage panel formats reset times like:
-    //   "Mar 22 at 11pm (America/Los_Angeles)"
+    //   "Dec 20, 11pm (America/New_York)"
+    //   "Mar 22 at 11pm (America/Los_Angeles)"   (older CLI versions)
     //   "2pm"                       (today/tomorrow)
     // Codex hands us a unix timestamp directly, no parsing needed.
 
@@ -236,7 +237,7 @@ final class UsageStore: ObservableObject {
         ]
 
         if let m = try? NSRegularExpression(
-            pattern: #"([A-Za-z]+)\s+(\d+)\s+at\s+(\d+)(?::(\d+))?\s*(am|pm)"#,
+            pattern: #"([A-Za-z]+)\s+(\d+)(?:\s+at\s+|\s*,\s*)(\d+)(?::(\d+))?\s*(am|pm)"#,
             options: .caseInsensitive
         ).firstMatch(in: stripped, range: NSRange(stripped.startIndex..., in: stripped)) {
             let group = { (i: Int) -> String in

@@ -8,7 +8,8 @@
 # Usage: fetch-quota.exp <path-to-claude>
 
 log_user 1
-set timeout 20
+# The default 2000-char buffer can drop the start of a full-screen dialog.
+match_max 20000
 
 if {$argc < 1} {
     puts stderr "usage: fetch-quota.exp <claude-path>"
@@ -16,26 +17,95 @@ if {$argc < 1} {
 }
 set claude [lindex $argv 0]
 
-# Spawn under a pty so claude renders its TUI.
-spawn -noecho $claude
-
-# Some directories trigger a workspace-trust dialog on first run.
-# Option 1 (Yes, trust) is pre-selected; send Enter to confirm.
-# Skip silently after 3s if no dialog appears.
-set timeout 3
-expect {
-    -re {trust|Trust} {
-        send "\r"
-        sleep 2
-    }
-    timeout {}
+# End the session without waiting on it. Closing the pty hangs up claude; the
+# TERM covers a session that ignores the hangup.
+proc finish {code} {
+    global claude_pid
+    catch {close}
+    catch {exec kill -TERM $claude_pid 2>/dev/null}
+    exit $code
 }
 
-# Trigger /usage, give the panel time to render, then quit cleanly.
-set timeout 20
+# Which key sequence picks "Yes, I trust this folder"? Returns "" when the
+# highlighted option can't be identified, so we never confirm blindly.
+proc trust_keys {screen} {
+    # Drop cursor/color escapes; the remaining words may have no spaces.
+    regsub -all {\x1b\[[0-9;?<>=]*[A-Za-z]} $screen {} text
+    # The highlight arrow (U+276F), decoded as UTF-8 or byte-by-byte depending
+    # on the locale the app was launched with.
+    set arrow {(?:❯|â\u009d¯)\s*(?:\d+\.\s*)?}
+    set yes {Yes,\s*I\s*trust\s*this\s*folder}
+    if {[regexp -nocase "$arrow$yes" $text]} {
+        return "\r"
+    }
+    if {[regexp -nocase "${arrow}No,\\s*exit\\s*(?:\\d+\\.\\s*)?$yes" $text]} {
+        return "\x1b\[B\r"
+    }
+    return ""
+}
+
+# Spawn under a pty so claude renders its TUI.
+spawn -noecho $claude
+set claude_pid [exp_pid]
+
+# Claude separates words with spaces or cursor-position escapes.
+set gap {(?:\s|\x1b\[[0-9;?]*[A-Za-z])*}
+set trust_dialog "(?i)trust${gap}this${gap}folder.*to${gap}confirm"
+set other_dialog "(?i)enter${gap}to${gap}confirm.*esc${gap}to${gap}cancel"
+
+# Answer startup dialogs until none has appeared for 4s.
+set dialogs 0
+set trust_answered 0
+set timeout 4
+expect {
+    -re $trust_dialog {
+        if {[incr dialogs] > 3} { finish 3 }
+        # Moving the highlight can redraw the dialog. Answer it only once, so a
+        # second Enter can't land on whatever screen comes next.
+        if {$trust_answered} { exp_continue }
+        set trust_answered 1
+        set keys [trust_keys $expect_out(buffer)]
+        if {$keys eq ""} { finish 3 }
+        sleep 0.5
+        # Arrow and Enter go separately so the highlight moves before we confirm.
+        if {[string length $keys] > 1} {
+            send -- [string range $keys 0 end-1]
+            sleep 0.5
+        }
+        send "\r"
+        exp_continue
+    }
+    -re $other_dialog {
+        # e.g. "Try the new fullscreen renderer?". Cancel it: the Enter after
+        # /usage would otherwise accept its default on the user's behalf.
+        if {[incr dialogs] > 3} { finish 3 }
+        sleep 0.5
+        send "\x1b"
+        exp_continue
+    }
+    timeout {}
+    eof { finish 0 }
+}
+
+# Trigger /usage and give the panel time to render and refresh.
 send "/usage\r"
-sleep 6
+set timeout 6
+expect {
+    timeout {}
+    eof { finish 0 }
+}
+
+# Quit cleanly, but don't wait forever if /exit doesn't take.
 send "\x1b"
-sleep 1
+set timeout 1
+expect {
+    timeout {}
+    eof { finish 0 }
+}
 send "/exit\r"
-expect eof
+set timeout 3
+expect {
+    timeout {}
+    eof {}
+}
+finish 0

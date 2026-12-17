@@ -41,8 +41,9 @@ The two services expose usage data very differently, so we use a different mecha
 There's no public API for the per-account Claude Code quota. The only way to read it is by running the `claude` CLI and asking for `/usage`:
 
 1. On launch, the bundled [`fetch-quota.exp`](AIFuelGauge/Resources/fetch-quota.exp) script spawns `claude` under a pty (needed because `claude` falls back to print mode without a TTY).
-2. The script waits for the `/usage` panel to render, sends `/exit`, and captures the output.
-3. A Swift parser ([`QuotaFetcher.swift`](AIFuelGauge/Sources/Services/QuotaFetcher.swift)) strips ANSI, locates the three section markers, and extracts the percentages and reset times.
+2. It runs in an empty folder the app creates, `~/Library/Application Support/AI Fuel Gauge/claude-session`. When Claude Code asks whether to trust that folder, the script selects "Yes, I trust this folder". It cancels other startup dialogs.
+3. The script waits for the `/usage` panel to render, sends `/exit`, and captures the output.
+4. A Swift parser ([`QuotaFetcher.swift`](AIFuelGauge/Sources/Services/QuotaFetcher.swift)) strips ANSI, locates the three section markers, and extracts the percentages and reset times.
 
 ### OpenAI Codex
 
@@ -75,7 +76,7 @@ This project started as a re-implementation of that one with a different safety 
 ## Safety stance
 
 - The app is **not sandboxed** (it needs to spawn `claude` and `codex` outside the sandbox).
-- It spawns `claude` once on launch + every 20 min while running, without the dangerous flag. The bundled expect script is ~30 lines and only sends `/usage` then `/exit`.
+- It spawns `claude` once on launch + every 20 min while running, without the dangerous flag. The bundled expect script only answers startup dialogs (trusting the app's own empty folder, cancelling others), then sends `/usage` and `/exit`.
 - It spawns `codex app-server` for ~1 second per refresh, exchanges two JSON messages, then exits.
 - No log files. No telemetry. No network calls of its own (both subprocesses talk to their respective vendors).
 - The whole codebase fits in your head. Read [QuotaFetcher.swift](AIFuelGauge/Sources/Services/QuotaFetcher.swift), [CodexFetcher.swift](AIFuelGauge/Sources/Services/CodexFetcher.swift), and [fetch-quota.exp](AIFuelGauge/Resources/fetch-quota.exp) to see exactly what it does.
@@ -96,7 +97,7 @@ Either CLI being missing is fine — the corresponding section will show an erro
 ```
 AIFuelGauge/
 ├── Resources/
-│   └── fetch-quota.exp            # 30-line expect script for Claude TUI
+│   └── fetch-quota.exp            # expect script for Claude TUI
 └── Sources/
     ├── App/
     │   └── AIFuelGaugeApp.swift   # @main, MenuBarExtra, label
@@ -119,4 +120,4 @@ MIT. See [LICENSE](LICENSE).
 
 The dropdown also shows weekly usage saved by the active account in the Grok Bot desktop app. Open **Plan & Usage** in Grok Bot to update its saved reading, then refresh the gauge. The gauge reads only the local account selector and weekly usage cache; it does not read credentials or make Grok network requests. Expired readings, readings older than 24 hours, and previous quota cycles show an explanatory status instead of zero usage.
 
-Run `python3 Tests/run-grok-tests.py` to check the cache adapter against synthetic fixtures.
+Run `python3 Tests/run-grok-tests.py` to check the cache adapter against synthetic fixtures, and `python3 Tests/run-claude-tests.py` to check the Claude `/usage` parser.

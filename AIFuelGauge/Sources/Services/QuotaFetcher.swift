@@ -5,6 +5,7 @@ enum QuotaFetcherError: LocalizedError {
     case scriptNotFound
     case spawnFailed(String)
     case timedOut
+    case folderNotTrusted
     case parseFailed(String)
 
     var errorDescription: String? {
@@ -17,6 +18,9 @@ enum QuotaFetcherError: LocalizedError {
             return "Failed to run claude: \(detail)"
         case .timedOut:
             return "Quota fetch timed out. The /usage panel didn't render in time."
+        case .folderNotTrusted:
+            return "Claude Code's folder trust prompt wasn't accepted, so /usage never opened. "
+                + "Run `claude` in \"~/\(QuotaFetcher.workingFolder)\" and choose \"Yes, I trust this folder\", then refresh."
         case .parseFailed(let detail):
             return "Couldn't parse /usage output: \(detail)"
         }
@@ -27,13 +31,21 @@ enum QuotaFetcherError: LocalizedError {
 ///
 /// Safety invariants:
 /// - NEVER passes `--dangerously-skip-permissions`. (See fetch-quota.exp.)
-/// - Runs from `~/.claude` to avoid the workspace-trust dialog.
+/// - Runs from an empty folder owned by this app. Claude Code asks whether to
+///   trust any new folder, and fetch-quota.exp answers "Yes, I trust this
+///   folder". Keeping the folder empty means that answer covers no project
+///   files, settings or hooks.
 /// - Hard process timeout — never leaves a CLI session hanging.
 /// - Why expect? `claude` detects when stdin/stdout aren't a TTY and falls
 ///   through to print mode, where `/usage` is interpreted as a prompt instead
 ///   of a slash command. The bundled fetch-quota.exp gives it a real pty.
 struct QuotaFetcher {
-    private let hardKillSeconds: TimeInterval = 18
+    /// Relative to the home directory.
+    static let workingFolder = "Library/Application Support/AI Fuel Gauge/claude-session"
+
+    /// Longer than fetch-quota.exp normally needs, even with two startup
+    /// dialogs (~24s).
+    private let hardKillSeconds: TimeInterval = 28
 
     func fetch() async throws -> QuotaData {
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<QuotaData, Error>) in
@@ -60,7 +72,13 @@ struct QuotaFetcher {
         }
 
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let claudeDir = "\(home)/.claude"
+        let workingDir = URL(fileURLWithPath: home).appendingPathComponent(workingFolder, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: workingDir, withIntermediateDirectories: true)
+        } catch {
+            // Don't fall back to another folder: the script would trust it.
+            throw QuotaFetcherError.spawnFailed(error.localizedDescription)
+        }
 
         let process = Process()
         let stdout = Pipe()
@@ -68,7 +86,7 @@ struct QuotaFetcher {
 
         process.executableURL = URL(fileURLWithPath: "/usr/bin/expect")
         process.arguments = ["-f", scriptPath, claudePath]
-        process.currentDirectoryURL = URL(fileURLWithPath: FileManager.default.fileExists(atPath: claudeDir) ? claudeDir : home)
+        process.currentDirectoryURL = workingDir
         process.standardOutput = stdout
         process.standardError = stderr
         process.environment = minimalEnv(home: home)
@@ -158,7 +176,9 @@ struct QuotaFetcher {
     //
     // Strategy:
     //   1. Strip ANSI / OSC / charset-switch escapes thoroughly.
-    //   2. Locate each of the three section markers by regex.
+    //   2. Locate each of the three section markers by regex. Redraws only
+    //      resend changed cells, so a word can lose a letter ("Currnt wek");
+    //      if the exact marker is absent, allow one missing letter per word.
     //   3. For each section, slice from its marker to the next section or to
     //      a known terminator ("What's contributing", "Esc to cancel", etc.)
     //      so descriptive footer text never bleeds into reset strings.
@@ -169,28 +189,43 @@ struct QuotaFetcher {
     static func parse(_ raw: String) throws -> QuotaData {
         let clean = stripAnsi(raw)
 
-        let sectionMarkers: [(QuotaMetric.Kind, String)] = [
-            (.session,      #"Current\s*session\b"#),
-            (.weeklyAll,    #"Current\s*week\s*\(?\s*all\s*models"#),
-            (.weeklySonnet, #"Current\s*week\s*\(?\s*Sonnet"#),
+        let current = lossy("Current"), week = lossy("week")
+        let sectionMarkers: [(kind: QuotaMetric.Kind, exact: String, damaged: String)] = [
+            (.session,
+             #"Current\s*session\b"#,
+             #"\#(current)\s*\#(lossy("session"))\b"#),
+            (.weeklyAll,
+             #"Current\s*week\s*\(?\s*all\s*models"#,
+             #"\#(current)\s*\#(week)\s*\(?\s*\#(lossy("all"))\s*\#(lossy("models"))"#),
+            (.weeklySonnet,
+             #"Current\s*week\s*\(?\s*Sonnet"#,
+             #"\#(current)\s*\#(week)\s*\(?\s*\#(lossy("Sonnet"))"#),
         ]
 
         // Locate each section's offset in `clean`. Sort by document order
         // so each section's slice runs to the next section's start.
         struct Located { let kind: QuotaMetric.Kind; let start: String.Index }
-        let located: [Located] = sectionMarkers.compactMap { kind, pattern in
-            guard let r = clean.range(
-                of: pattern, options: [.regularExpression, .caseInsensitive]
-            ) else { return nil }
-            return Located(kind: kind, start: r.lowerBound)
+        let located: [Located] = sectionMarkers.compactMap { marker in
+            guard let r = firstMatch(marker.exact, orDamaged: marker.damaged, in: clean)
+            else { return nil }
+            return Located(kind: marker.kind, start: r.lowerBound)
         }.sorted { $0.start < $1.start }
 
         guard !located.isEmpty else {
+            // Either the dialog is still up or claude exited because of it.
+            if clean.range(
+                of: #"isn.{0,3}t\s*trusted|trust\s*this\s*folder"#,
+                options: [.regularExpression, .caseInsensitive]
+            ) != nil {
+                throw QuotaFetcherError.folderNotTrusted
+            }
             throw QuotaFetcherError.parseFailed("no Current* section markers found")
         }
 
         // Anything from these terminators onward is descriptive footer text,
-        // not metric content. We clamp every section's end at the earliest one.
+        // not metric content. We clamp each section's end at the first one after
+        // its start: startup dialogs shown before the panel also say "esc to
+        // cancel", and redraws can add a section after an earlier footer.
         let terminatorPatterns = [
             #"What'?s\s*contributing"#,
             #"Approxim"#,
@@ -198,12 +233,15 @@ struct QuotaFetcher {
             #"Refreshing"#,
             #"Esc\s*to\s*cancel"#,
         ]
-        let footerStart: String.Index = terminatorPatterns
-            .compactMap { clean.range(of: $0, options: [.regularExpression, .caseInsensitive])?.lowerBound }
-            .min() ?? clean.endIndex
 
         var section: [QuotaMetric.Kind: (pct: Int, reset: String)] = [:]
         for (i, item) in located.enumerated() {
+            let footerStart: String.Index = terminatorPatterns
+                .compactMap {
+                    clean.range(of: $0, options: [.regularExpression, .caseInsensitive],
+                                range: item.start..<clean.endIndex)?.lowerBound
+                }
+                .min() ?? clean.endIndex
             let sectionEnd: String.Index
             if i + 1 < located.count {
                 sectionEnd = min(located[i + 1].start, footerStart)
@@ -241,15 +279,35 @@ struct QuotaFetcher {
     /// Find "Resets" inside a section slice, then capture only the immediately
     /// following datetime token. Bounded to avoid descriptive-text bleed.
     private static func extractReset(_ section: String) -> String? {
-        guard let r = section.range(of: #"Resets?"#, options: [.regularExpression, .caseInsensitive])
-        else { return nil }
+        guard let r = firstMatch("Resets?", orDamaged: lossy("Resets"), in: section) else { return nil }
         // Cap at 60 chars — a reset string is always short. Defensive ceiling
         // against TUI redraws splicing extra content in.
         let after = section[r.upperBound...]
-        let capped = after.prefix(60)
+        var capped = after.drop(while: \.isWhitespace).prefix(60)
+        // Keep only the date/time and timezone, not the " · day 3 of 7" suffix.
+        if let end = capped.firstIndex(where: { $0.isNewline || $0 == "·" }) {
+            capped = capped[..<end]
+        }
+        if let close = capped.firstIndex(of: ")") {
+            capped = capped[...close]
+        }
         let raw = capped.trimmingCharacters(in: .whitespacesAndNewlines)
         let spaced = restoreResetSpacing(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         return spaced.isEmpty ? nil : spaced
+    }
+
+    /// Find `exact`, or failing that, the version with letters lost to a redraw.
+    private static func firstMatch(_ exact: String, orDamaged damaged: String, in s: String) -> Range<String.Index>? {
+        let options: String.CompareOptions = [.regularExpression, .caseInsensitive]
+        return s.range(of: exact, options: options) ?? s.range(of: damaged, options: options)
+    }
+
+    /// Regex matching `word` whole or with any one letter after the first missing.
+    private static func lossy(_ word: String) -> String {
+        let shortened = word.indices.dropFirst().map { i in
+            String(word[..<i]) + String(word[word.index(after: i)...])
+        }
+        return "(?:" + ([word] + shortened).joined(separator: "|") + ")"
     }
 
     /// The TUI collapses inter-word whitespace. We restore spaces ONLY in known
@@ -260,6 +318,8 @@ struct QuotaFetcher {
         let subs: [(String, String)] = [
             // Month + digit (May18 → May 18)
             (#"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)(\d)"#, "$1 $2"),
+            // day + comma + hour (20,11pm → 20, 11pm)
+            (#"(\d),(\d)"#, "$1, $2"),
             // digit + "at" + digit (18at12 → 18 at 12)
             (#"(\d)at(\d)"#, "$1 at $2"),
             // am/pm + ( (12am( → 12am ()
